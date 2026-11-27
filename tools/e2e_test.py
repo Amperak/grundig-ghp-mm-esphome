@@ -9,7 +9,7 @@ WCH pri opakovanem otevreni hlasi chybu 31).
 3. zapne "Povolit zápis", nastavi TUV a rezim,
 4. overi, ze simulator dostal zapisy 0x06 a ze je ESP potvrdilo.
 
-  .venv\\Scripts\\python -I -X utf8 tools\\e2e_test.py --port COM8 --host 192.168.2.155
+  .venv\\Scripts\\python -I -X utf8 tools\\e2e_test.py --port COM8 --host grundig.local
 """
 
 import argparse

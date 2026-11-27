@@ -3,7 +3,10 @@
 WiFi brána pro tepelné čerpadlo **Grundig GHP-MM10** s ovladačem **GR-LC07**.
 ESP8266 poslouchá RS485 sběrnici mezi jednotkou a ovladačem a hodnoty
 ukazuje na vlastní webové stránce. Umí i omezeně zapisovat: režim, zapnutí
-a žádané teploty. Později jde zapnout `api:` a stejné entity budou v Home Assistantu.
+a žádané teploty. Stejné entity jsou přes API i v Home Assistantu.
+
+> Projekt je amatérský, bez vazby na výrobce. Zápis do ovladače je ověřený
+> jen na jednom GHP-MM10. Používáš ho na vlastní riziko.
 
 Popis protokolu pochází z projektu
 [a1bert01/GHP-MM-sniffer](https://github.com/a1bert01/GHP-MM-sniffer) (GPL-3.0).
@@ -92,12 +95,28 @@ Proč takhle:
 
 ## Instalace a nahrání
 
+Potřebuješ:
+- Windows 10/11 (návod a skripty `.cmd` jsou pro Windows, pro Linux/macOS viz níže),
+- [Python 3.12](https://www.python.org/downloads/) (při instalaci zaškrtni „Add to PATH“),
+- [Git](https://git-scm.com/download/win),
+- ovladač USB převodníku na D1 mini PRO (CP210x od Silicon Labs).
+
 ```powershell
-cd C:\Users\Amperak_W541\Claude_GHP
+git clone https://github.com/Amperak/grundig-ghp-mm-esphome.git
+cd grundig-ghp-mm-esphome
 python -m venv .venv
 .venv\Scripts\pip install -r requirements.txt   # verze ESPHome je zamknutá, viz CLAUDE.md
-copy secrets.yaml.example secrets.yaml   # a vyplň heslo pro OTA
+copy secrets.yaml.example secrets.yaml   # a vyplň vlastní heslo pro OTA
 ```
+
+První kompilace stáhne toolchain pro ESP8266 (několik set MB) a trvá pár minut.
+
+Linux/macOS: místo `esphome.cmd` použij přímo `.venv/bin/esphome compile ghp-mm10.yaml`.
+Nastavení `ESPHOME_ARDUINO8266_PREFIX` tam není potřeba. Kontrolu uložených nastavení
+spustíš příkazem `.venv/bin/python tools/check_prefs.py ghp-mm10.yaml`.
+
+Hotový firmware pro nahrání přes web vyrobí `.\sestav-firmware.cmd`. Skript zkontroluje
+uložená nastavení, zkompiluje firmware a zkopíruje ho do `firmware\grundig-ota.bin`.
 
 ESPHome spouštěj přes `esphome.cmd`. Ten nastaví cestu k toolchainu do `.esphome\`
 (s výchozí cestou v AppData build padal na chybějících hlavičkách).
@@ -239,3 +258,8 @@ brány se nikde nezobrazuje.
 
 Bez připojeného HA se brána nerestartuje (`reboot_timeout: 0s`).
 Klíč smaže tovární nastavení (5× RST). Bránu pak v HA přidej znovu.
+
+## Licence
+
+GPL-3.0, viz [LICENSE](LICENSE). Popis protokolu vychází z
+[a1bert01/GHP-MM-sniffer](https://github.com/a1bert01/GHP-MM-sniffer) (také GPL-3.0).
