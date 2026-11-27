@@ -5,9 +5,16 @@ namespace esphome {
 namespace ghp_mm {
 
 static const char *const TAG = "ghp_mm";
+static const char *const TAG_REG = "ghp_reg";
 
 static const size_t RX_MAX = 512;
 static const uint8_t MAX_WRITE_ATTEMPTS = 3;
+static const uint32_t DIAG_WINDOW_MS = 3000;  // jak dlouho po zapisu logovat vsechny ramce
+static const uint32_t BURST_GAP_US = 2500;    // ticho delsi nez ~2,5 znaku = novy blok
+// Modbus RTU: mezi ramci aspon 3,5 znaku (~4 ms pri 9600). Ovladac po sve odpovedi
+// potrebuje chvili, nez prepne na prijem - zapis poslany hned (~0,2 ms) neslysi.
+static const uint32_t WRITE_GAP_US = 10000;
+static const uint32_t WRITE_WINDOW_US = 100000;  // po teto dobe uz zapis nevkladat
 
 void GhpMm::setup() {
   if (this->flow_control_pin_ != nullptr) {
@@ -32,6 +39,10 @@ void GhpMm::loop() {
   while (this->available()) {
     if (!this->read_byte(&b))
       break;
+    uint32_t now_us = micros();
+    if (now_us - this->last_byte_us_ > BURST_GAP_US)
+      this->burst_gap_us_ = now_us - this->last_byte_us_;
+    this->last_byte_us_ = now_us;
     if (this->rx_.size() >= RX_MAX) {
       // nikdy by nemelo nastat, parser bere bajty prubezne
       this->bad_bytes_ += RX_MAX / 2;
@@ -40,6 +51,20 @@ void GhpMm::loop() {
     this->rx_.push_back(b);
   }
   this->parse_();
+
+  if (this->write_armed_) {
+    uint32_t silence = micros() - this->last_byte_us_;
+    if (this->last_byte_us_ != this->armed_byte_us_ || this->available()) {
+      // jednotka (nebo nekdo jiny) zacal vysilat - tentokrat nevkladat
+      this->write_armed_ = false;
+      if (this->diag_active_())
+        ESP_LOGI(TAG, "[diag t=%u] zapis odlozen, sbernice neni volna", (unsigned) millis());
+    } else if (silence >= WRITE_GAP_US) {
+      this->write_armed_ = false;
+      if (silence <= WRITE_WINDOW_US)
+        this->send_pending_write_();
+    }
+  }
 }
 
 // ---------------------------------------------------------------- CRC
@@ -75,6 +100,9 @@ void GhpMm::parse_() {
     if (r == NEED_MORE)
       return;
     if (r == BAD) {
+      if (this->diag_active_())
+        ESP_LOGI(TAG, "[diag t=%u] zahozen bajt %02X (v bufferu %u B)", (unsigned) millis(), this->rx_[0],
+                 (unsigned) this->rx_.size());
       this->bad_bytes_++;
       this->rx_.erase(this->rx_.begin());
       continue;
@@ -97,7 +125,28 @@ GhpMm::ParseResult GhpMm::try_parse_(size_t &consumed) {
       return NEED_MORE;
     if (!this->crc_ok_(5))
       return BAD;
-    ESP_LOGW(TAG, "Modbus vyjimka fc=0x%02X kod=%u", fc & 0x7F, p[2]);
+    // Odpoved ovladace "tohle neumim" na dotaz jednotky (kod 2 = neplatna adresa).
+    this->exceptions_++;
+    this->log_frame_("vyjimka", 5);
+    // Jednotka opakuje stejny dotaz porad dokola (MM10: adresa 2200, kazdych ~5 s),
+    // proto se kazda kombinace fc/adresa/kod loguje jen poprve; dal jen pocitadlo.
+    {
+      bool known_req = this->pending_fc_ == (fc & 0x7F);
+      uint32_t key = (uint32_t(fc) << 24) | (uint32_t(p[2]) << 16) | (known_req ? this->pending_addr_ : 0xFFFF);
+      bool seen = false;
+      for (uint32_t k : this->logged_exceptions_)
+        seen |= k == key;
+      if (!seen && this->logged_exceptions_.size() < 16) {
+        this->logged_exceptions_.push_back(key);
+        if (known_req) {
+          ESP_LOGI(TAG, "Modbus vyjimka fc=0x%02X kod=%u na dotaz adresa %u, pocet %u (dalsi stejne se jen pocitaji)",
+                   fc & 0x7F, p[2], this->pending_addr_, this->pending_qty_);
+        } else {
+          ESP_LOGI(TAG, "Modbus vyjimka fc=0x%02X kod=%u (dalsi stejne se jen pocitaji)", fc & 0x7F, p[2]);
+        }
+      }
+    }
+    this->pending_fc_ = 0;
     consumed = 5;
     return OK;
   }
@@ -197,6 +246,14 @@ void GhpMm::store_regs_(uint16_t addr, const uint8_t *data, size_t count) {
     if (!is_stored_addr_(a))
       continue;
     int16_t v = int16_t((data[2 * i] << 8) | data[2 * i + 1]);
+    if (this->log_reg_changes_) {
+      auto it = this->regs_.find(a);
+      if (it == this->regs_.end()) {
+        ESP_LOGD(TAG_REG, "R %u=%d (prvni)", a, v);
+      } else if (it->second.value != v) {
+        ESP_LOGD(TAG_REG, "R %u=%d (bylo %d)", a, v, it->second.value);
+      }
+    }
     this->regs_[a] = Reg{v, now};
   }
 }
@@ -298,8 +355,11 @@ void GhpMm::on_controller_read_response_(uint16_t addr, size_t count) {
     }
     ++it;
   }
-  // 2) ovladac prave odpovedel -> sbernice je volna, vlozime max. jeden zapis
-  this->send_pending_write_();
+  // 2) ovladac prave odpovedel -> po kratkem tichu vlozime max. jeden zapis (viz loop)
+  if (this->write_enabled_ && !this->write_queue_.empty()) {
+    this->write_armed_ = true;
+    this->armed_byte_us_ = this->last_byte_us_;
+  }
 }
 
 void GhpMm::send_pending_write_() {
@@ -319,6 +379,7 @@ void GhpMm::send_pending_write_() {
   f[6] = crc & 0xFF;
   f[7] = crc >> 8;
 
+  uint32_t gap_us = micros() - this->last_byte_us_;
   if (this->flow_control_pin_ != nullptr)
     this->flow_control_pin_->digital_write(true);
   this->write_array(f, sizeof(f));
@@ -328,7 +389,11 @@ void GhpMm::send_pending_write_() {
 
   w.attempts++;
   this->writes_sent_++;
-  ESP_LOGI(TAG, "Odeslan zapis %u=%d (pokus %u)", w.addr, w.value, w.attempts);
+  char hex[3 * 8 + 1];
+  hex_(f, sizeof(f), hex, sizeof(hex));
+  ESP_LOGI(TAG, "[diag t=%u] Odeslan zapis %u=%d (pokus %u), %u us po poslednim bajtu: %s", (unsigned) millis(),
+           w.addr, w.value, w.attempts, (unsigned) gap_us, hex);
+  this->diag_until_ms_ = millis() + DIAG_WINDOW_MS;
   // presun na konec, at jeden nepotvrzeny zapis neblokuje ostatni
   if (this->write_queue_.size() > 1) {
     PendingWrite tmp = w;
@@ -337,23 +402,32 @@ void GhpMm::send_pending_write_() {
   }
 }
 
-void GhpMm::log_frame_(const char *what, size_t len) {
-  if (!this->log_frames_)
-    return;
+void GhpMm::hex_(const uint8_t *data, size_t len, char *buf, size_t buf_size) {
   static const char HEX_CHARS[] = "0123456789ABCDEF";
-  char buf[3 * 64 + 4];
-  size_t n = len > 64 ? 64 : len, pos = 0;
-  for (size_t i = 0; i < n; i++) {
-    buf[pos++] = HEX_CHARS[this->rx_[i] >> 4];
-    buf[pos++] = HEX_CHARS[this->rx_[i] & 0x0F];
+  size_t pos = 0;
+  for (size_t i = 0; i < len && pos + 4 < buf_size; i++) {
+    buf[pos++] = HEX_CHARS[data[i] >> 4];
+    buf[pos++] = HEX_CHARS[data[i] & 0x0F];
     buf[pos++] = ' ';
   }
-  if (len > n) {
-    buf[pos++] = '.';
-    buf[pos++] = '.';
-  }
+  if (pos > 0)
+    pos--;  // posledni mezera
   buf[pos] = '\0';
-  ESP_LOGD(TAG, "%s (%u B): %s", what, (unsigned) len, buf);
+}
+
+void GhpMm::log_frame_(const char *what, size_t len) {
+  bool diag = this->diag_active_();
+  if (!this->log_frames_ && !diag)
+    return;
+  char buf[3 * 64 + 4];
+  size_t n = len > 64 ? 64 : len;
+  hex_(this->rx_.data(), n, buf, sizeof(buf));
+  if (diag) {
+    ESP_LOGI(TAG, "[diag t=%u ticho pred %u us] %s (%u B): %s%s", (unsigned) millis(),
+             (unsigned) this->burst_gap_us_, what, (unsigned) len, buf, len > n ? " .." : "");
+  } else {
+    ESP_LOGD(TAG, "%s (%u B): %s%s", what, (unsigned) len, buf, len > n ? " .." : "");
+  }
 }
 
 }  // namespace ghp_mm

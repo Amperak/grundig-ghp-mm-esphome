@@ -30,6 +30,8 @@ class GhpMm : public Component, public uart::UARTDevice {
   void set_flow_control_pin(GPIOPin *pin) { this->flow_control_pin_ = pin; }
   void set_slave_id(uint8_t id) { this->slave_id_ = id; }
   void set_log_frames(bool log) { this->log_frames_ = log; }
+  // kazda zmena registru do logu (tag ghp_reg): "R adresa=nova (bylo stara)"
+  void set_log_reg_changes(bool log) { this->log_reg_changes_ = log; }
 
   // --- registry videne na sbernici ---
   // Hodnota je platna, jen kdyz byla videt v poslednich max_age_ms.
@@ -47,6 +49,7 @@ class GhpMm : public Component, public uart::UARTDevice {
   // --- diagnostika ---
   uint32_t frames_ok() const { return this->frames_ok_; }
   uint32_t bad_bytes() const { return this->bad_bytes_; }
+  uint32_t exceptions() const { return this->exceptions_; }
   uint32_t writes_sent() const { return this->writes_sent_; }
   uint32_t writes_confirmed() const { return this->writes_confirmed_; }
   uint32_t writes_failed() const { return this->writes_failed_; }
@@ -77,10 +80,14 @@ class GhpMm : public Component, public uart::UARTDevice {
   void on_controller_read_response_(uint16_t addr, size_t count);
   void send_pending_write_();
   void log_frame_(const char *what, size_t len);
+  static void hex_(const uint8_t *data, size_t len, char *buf, size_t buf_size);
+  // diagnosticke okno po odeslani zapisu: loguje vse, co na sbernici prijde
+  bool diag_active_() const { return int32_t(millis() - this->diag_until_ms_) < 0; }
 
   GPIOPin *flow_control_pin_{nullptr};
   uint8_t slave_id_{240};
   bool log_frames_{false};
+  bool log_reg_changes_{false};
   bool write_enabled_{false};
 
   std::vector<uint8_t> rx_;
@@ -94,10 +101,20 @@ class GhpMm : public Component, public uart::UARTDevice {
 
   uint32_t frames_ok_{0};
   uint32_t bad_bytes_{0};
+  uint32_t exceptions_{0};
+  // adresy dotazu, na ktere uz vyjimka byla zalogovana (dalsi se jen pocitaji)
+  std::vector<uint32_t> logged_exceptions_;
   uint32_t writes_sent_{0};
   uint32_t writes_confirmed_{0};
   uint32_t writes_failed_{0};
   uint32_t last_frame_ms_{0};
+  // casovani sbernice (pro diagnostiku vkladani zapisu)
+  uint32_t last_byte_us_{0};   // kdy jsme naposledy cetli bajt
+  uint32_t burst_gap_us_{0};   // ticho pred poslednim souvislym blokem bajtu
+  uint32_t diag_until_ms_{0};
+  // zapis se posila az po WRITE_GAP_US ticha po odpovedi ovladace
+  bool write_armed_{false};
+  uint32_t armed_byte_us_{0};
   bool have_frame_{false};
 
   HighFrequencyLoopRequester high_freq_;

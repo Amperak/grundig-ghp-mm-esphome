@@ -1,20 +1,128 @@
 # Grundig GHP-MM10 + ovladac GR-LC07 -> WiFi brana na Wemos D1 mini PRO (ESP8266)
 #
 # Zapojeni (viz README.md):
-#   D7 (GPIO13) = RX  <- RO modulu RS485 (3,3 V modul!)
-#   D8 (GPIO15) = TX  -> DI modulu RS485
-#   D1 (GPIO5)  = DE+/RE modulu RS485 (smer vysilani)
-#   RS485 A = cerveny vodic, B = hnedy vodic, GND = cerny
+#   Prevodnik MAX487 napajeny z 5 V:
+#   D7 (GPIO13) = RX  <- RO (pin 1) pres delic 1k/2k (5 V -> 3,3 V)
+#   D8 (GPIO15) = TX  -> DI (pin 4)
+#   D1 (GPIO5)  = DE (pin 3), 10k pull-down na GND; /RE (pin 2) na GND
+#   RS485 A (pin 6) = cerveny vodic, B (pin 7) = hnedy vodic, GND = cerny
 #
 # Vychozi stav: ESP jen posloucha. Zapis do ovladace je mozny az po zapnuti
-# prepinace "Povolit zápis" (po 30 min se sam vypne, po restartu je vypnuty).
+# prepinace "Povolit zápis" (sam se vypne po nastavitelne dobe, vychozi 30 min;
+# po restartu je vzdy vypnuty).
 
 esphome:
-  name: ghp-mm10
-  friendly_name: GHP-MM10
+  # Vychozi jmeno pro cislo zarizeni 0. Cislo 1-99 (nastaveni na webu) zmeni
+  # pri startu jmeno na grundigN (http://grundigN.local), "Grundig TČ N"
+  # a AP "GrundigN nastaveni" -> vic bran v jedne siti a jednom HA.
+  name: grundig
+  friendly_name: Grundig TČ
+  on_boot:
+    # po obnoveni globals (HARDWARE), pred startem WiFi (WIFI) a mDNS
+    priority: 600
+    then:
+      - lambda: |-
+          static char name_buf[16], friendly_buf[32], ap_ssid_buf[32];
+          int n = id(g_device_no);
+          auto ap = wifi::global_wifi_component->get_ap();
+          if (n >= 1 && n <= 99) {
+            int nl = snprintf(name_buf, sizeof(name_buf), "grundig%d", n);
+            int fl = snprintf(friendly_buf, sizeof(friendly_buf), "Grundig TČ %d", n);
+            // na ESP8266 je arch_init() prazdne, opakovane volani jen prepise jmena
+            App.pre_setup(name_buf, nl, friendly_buf, fl);
+            snprintf(ap_ssid_buf, sizeof(ap_ssid_buf), "Grundig%d nastaveni", n);
+            ap.set_ssid(ap_ssid_buf);
+          }
+          if (id(g_ap_password).size() >= 8)
+            ap.set_password(id(g_ap_password));
+          wifi::global_wifi_component->set_ap(ap);
+          ESP_LOGI("cfg", "Zarizeni c. %d: %s.local", n, App.get_name().c_str());
+          web_server_base::global_web_server_base->set_auth_username(id(g_web_user).c_str());
+          web_server_base::global_web_server_base->set_auth_password(id(g_web_password).c_str());
 
 esp8266:
   board: d1_mini_pro
+  # ulozena hesla (globals) prezij vypnuti napajeni jen ve flash, ne v RTC
+  restore_from_flash: true
+
+# Hesla menitelna z webu (sekce "Nastavení brány"). Vychozi: AP 12345678, web admin/admin.
+#
+# !!! UKLADANA NASTAVENI - PRAVIDLO PRO DALSI UPRAVY !!!
+# ESP8266 uklada nastaveni do flash ZA SEBOU v poradi, v jakem vznikaji
+# (globals nize, pak WiFi). Pridani, odebrani, prehozeni nebo zmena typu ci
+# max_restore_data_length cehokoli v tomto seznamu posune ulozenou WiFi
+# a ESP ji zapomene (stejne tak hesla a cislo zarizeni za zmenou).
+#  - nove ukladane nastaveni = pouzij REZERVU (g_res_*), jeji id NEPREJMENOVAVEJ
+#    (z id se pocita kontrolni hash, prejmenovani smaze jeji hodnotu)
+#  - nepridavej dalsi globals s restore_value ani entity s restore_value: true
+#    nebo restore_mode: RESTORE_* (taky zakladaji zaznamy pred WiFi)
+#  - nemen verzi ESPHome bez overeni (viz requirements.txt)
+#  - CELKEM je na ulozena nastaveni jen 128 slov (512 B). WiFi (26 slov) a
+#    pocitadlo resetu (2) jsou az ZA timto seznamem - kdyz se seznam nevejde,
+#    WiFi se tise neulozi. Kontrola: tools/check_prefs.py (vola ji
+#    sestav-firmware.cmd).
+globals:
+  - id: g_ap_password
+    type: std::string
+    restore_value: true
+    max_restore_data_length: 32
+    initial_value: '"12345678"'
+  - id: g_web_user
+    type: std::string
+    restore_value: true
+    max_restore_data_length: 16
+    initial_value: '"admin"'
+  - id: g_web_password
+    type: std::string
+    restore_value: true
+    max_restore_data_length: 32
+    initial_value: '"admin"'
+  # 0 = grundig.local, 1-99 = grundigN.local (projevi se po restartu)
+  - id: g_device_no
+    type: int
+    restore_value: true
+    initial_value: '0'
+  # automaticke vypnuti "Povolit zápis" v minutach, 0 = nikdy
+  - id: g_write_timeout_min
+    type: int
+    restore_value: true
+    initial_value: '30'
+  # ---- REZERVY pro budouci nastaveni (zatim nepouzite), viz pravidlo vyse ----
+  - id: g_res_int_1
+    type: int
+    restore_value: true
+    initial_value: '0'
+  - id: g_res_int_2
+    type: int
+    restore_value: true
+    initial_value: '0'
+  - id: g_res_int_3
+    type: int
+    restore_value: true
+    initial_value: '0'
+  - id: g_res_int_4
+    type: int
+    restore_value: true
+    initial_value: '0'
+  - id: g_res_int_5
+    type: int
+    restore_value: true
+    initial_value: '0'
+  - id: g_res_int_6
+    type: int
+    restore_value: true
+    initial_value: '0'
+  - id: g_res_str_1
+    type: std::string
+    restore_value: true
+    max_restore_data_length: 32
+    initial_value: '""'
+  - id: g_res_str_2
+    type: std::string
+    restore_value: true
+    max_restore_data_length: 32
+    initial_value: '""'
+  # ---- konec seznamu ukladanych nastaveni - za tento radek nic nepridavat ----
 
 external_components:
   - source:
@@ -23,36 +131,60 @@ external_components:
     components: [ghp_mm]
 
 # UART0 je presmerovany na D7/D8 -> po USB se nic nevypisuje, logy jsou
-# na webu (http://ghp-mm10.local) a pres "esphome logs" po WiFi.
+# na webu (http://grundig.local) a pres "esphome logs" po WiFi.
 logger:
   baud_rate: 0
   level: DEBUG
 
+# WiFi sit neni ve firmwaru napevno. Pri prvnim startu (a kdykoli se ESP
+# nepripoji k ulozene siti dele nez ap_timeout) vysila AP "Grundig nastaveni"
+# (pri cisle zarizeni N "GrundigN nastaveni").
+# Po pripojeni k nemu se otevre stranka (nebo http://192.168.4.1), kde se
+# vybere sit ze seznamu a zada heslo. Udaje se ulozi do flash ESP.
 wifi:
-  ssid: !secret wifi_ssid
-  password: !secret wifi_password
   ap:
-    ssid: "GHP-MM10 nastaveni"
-    password: !secret ap_password
+    ssid: "Grundig nastaveni"
+    # vychozi heslo, zmena v UI (projevi se po restartu)
+    password: "12345678"
+    ap_timeout: 2min
 
 captive_portal:
 
 ota:
+  # nahrani z PC (esphome run/upload), heslo v secrets.yaml
   - platform: esphome
     password: !secret ota_password
+  # nahrani souboru .bin primo na webove strance (chranene prihlasenim webu)
+  - platform: web_server
 
-# Pro Home Assistant pozdeji odkomentuj (a v HA pridej zarizeni ESPHome):
-# api:
-#   encryption:
-#     key: !secret api_key
+# Tovarni nastaveni tlacitkem RST na D1 mini: 5x zmacknout, mezi stisky
+# nechat ESP nabehnout (cca 1-2 s), ale ne dele nez 10 s. Smaze WiFi a hesla.
+# (Pocita se i 5x vypnuti/zapnuti napajeni.)
+factory_reset:
+  resets_required: 5
+  max_delay: 10s
+
+# Home Assistant (ESPHome API, port 6053, funguje bez internetu).
+# Sifrovani bez klice ve firmwaru: klic vygeneruje a do brany posle HA
+# pri pridani zarizeni (kazda brana ma vlastni). Ulozi se ve flash AZ ZA WiFi.
+api:
+  encryption: {}
+  # bez HA se brana nema restartovat (vychozi by byl restart po 15 min)
+  reboot_timeout: 0s
 
 web_server:
   port: 80
   version: 3
+  # Web se nacita z oi.esphome.io (prohlizec potrebuje internet). Vestavena verze
+  # (local: true) nenacita js_include, takze by grafy nesly upravit.
+  local: false
+  # vyraznejsi grafy prubehu hodnot (oranzova, silnejsi cara)
+  js_include: web/chart-style.js
   auth:
     type: digest
+    # vychozi admin/admin, zmena v UI (plati hned)
     username: admin
-    password: !secret web_password
+    password: admin
   sorting_groups:
     - id: grp_ctrl
       name: "Ovládání"
@@ -72,6 +204,66 @@ web_server:
     - id: grp_diag
       name: "Diagnostika brány"
       sorting_weight: 90
+    - id: grp_cfg
+      name: "Nastavení brány"
+      sorting_weight: 100
+
+text:
+  - platform: template
+    name: "Heslo AP (8–32 znaků, restart)"
+    icon: mdi:wifi-lock
+    mode: password
+    min_length: 0
+    max_length: 32
+    entity_category: config
+    set_action:
+      - lambda: |-
+          if (x.size() < 8 || x.size() > 32) { ESP_LOGW("cfg", "Heslo AP musi mit 8-32 znaku, nezmeneno"); return; }
+          id(g_ap_password) = x;
+          ESP_LOGI("cfg", "Heslo AP zmeneno, projevi se po restartu");
+      - delay: 2s
+      - lambda: global_preferences->sync();
+    web_server: {sorting_group_id: grp_cfg, sorting_weight: 1}
+  - platform: template
+    name: "Uživatel webu (max. 16 znaků)"
+    icon: mdi:account
+    mode: text
+    min_length: 0
+    max_length: 16
+    entity_category: config
+    set_action:
+      - lambda: |-
+          if (x.empty() || x.size() > 16) { ESP_LOGW("cfg", "Uzivatel musi mit 1-16 znaku, nezmeneno"); return; }
+          id(g_web_user) = x;
+          web_server_base::global_web_server_base->set_auth_username(id(g_web_user).c_str());
+          ESP_LOGI("cfg", "Uzivatel webu zmenen");
+      - delay: 2s
+      - lambda: global_preferences->sync();
+    web_server: {sorting_group_id: grp_cfg, sorting_weight: 2}
+  - platform: template
+    name: "Heslo webu (4–32 znaků)"
+    icon: mdi:form-textbox-password
+    mode: password
+    min_length: 0
+    max_length: 32
+    entity_category: config
+    set_action:
+      - lambda: |-
+          if (x.size() < 4 || x.size() > 32) { ESP_LOGW("cfg", "Heslo webu musi mit 4-32 znaku, nezmeneno"); return; }
+          id(g_web_password) = x;
+          web_server_base::global_web_server_base->set_auth_password(id(g_web_password).c_str());
+          ESP_LOGI("cfg", "Heslo webu zmeneno");
+      - delay: 2s
+      - lambda: global_preferences->sync();
+    web_server: {sorting_group_id: grp_cfg, sorting_weight: 3}
+
+button:
+  - platform: restart
+    name: "Restart brány"
+    web_server: {sorting_group_id: grp_cfg, sorting_weight: 10}
+  - platform: factory_reset
+    name: "Tovární reset (smaže vše)"
+    web_server: {sorting_group_id: grp_cfg, sorting_weight: 11}
 
 uart:
   id: bus
@@ -83,15 +275,20 @@ uart:
 ghp_mm:
   id: ghp
   uart_id: bus
+  # DE prevodniku MAX487: v klidu 0 (prijem), pri zapisu 1.
+  # Pro modul s automatickym rizenim smeru tento radek smaz.
   flow_control_pin: GPIO5
   # true = kazdy ramec v logu (hex), hodi se pri prvnim oziveni
   log_frames: false
+  # kazda zmena registru do logu (tag ghp_reg) - pro mapovani registru,
+  # tools/record.py ji uklada do CSV jako entitu reg/<adresa>
+  log_reg_changes: true
 
 script:
   - id: write_auto_off
     mode: restart
     then:
-      - delay: 30min
+      - delay: !lambda "return (uint32_t) id(g_write_timeout_min) * 60000UL;"
       - switch.turn_off: sw_write
 
 # ============================================================ OVLADANI
@@ -107,7 +304,11 @@ switch:
     restore_mode: ALWAYS_OFF
     turn_on_action:
       - lambda: id(ghp).set_write_enabled(true);
-      - script.execute: write_auto_off
+      - if:
+          condition:
+            lambda: return id(g_write_timeout_min) > 0;
+          then:
+            - script.execute: write_auto_off
     turn_off_action:
       - lambda: id(ghp).set_write_enabled(false);
       - script.stop: write_auto_off
@@ -162,11 +363,61 @@ select:
           else if (x == "Chlazení + TUV") v = 9;
           else if (x == "Topení + TUV") v = 10;
           if (v) id(ghp).queue_write(2000, v);
+      - delay: 2s
+      - lambda: global_preferences->sync();
     web_server:
       sorting_group_id: grp_ctrl
       sorting_weight: 3
 
 number:
+  - platform: template
+    name: "Vypnout zápis po min (0=nikdy)"
+    icon: mdi:timer-lock-outline
+    entity_category: config
+    mode: box
+    min_value: 0
+    max_value: 1440
+    step: 1
+    unit_of_measurement: "min"
+    update_interval: 10s
+    lambda: return id(g_write_timeout_min);
+    set_action:
+      - lambda: |-
+          id(g_write_timeout_min) = (int) x;
+          ESP_LOGI("cfg", "Automaticke vypnuti zapisu: %d min", (int) x);
+      # pri zapnutem zapisu odpocet hned prenastavit
+      - if:
+          condition:
+            switch.is_on: sw_write
+          then:
+            - if:
+                condition:
+                  lambda: return id(g_write_timeout_min) > 0;
+                then:
+                  - script.execute: write_auto_off
+                else:
+                  - script.stop: write_auto_off
+    web_server: {sorting_group_id: grp_cfg, sorting_weight: 5}
+
+  - platform: template
+    name: "Číslo zařízení (po restartu)"
+    icon: mdi:numeric
+    entity_category: config
+    mode: box
+    min_value: 0
+    max_value: 99
+    step: 1
+    update_interval: 10s
+    lambda: return id(g_device_no);
+    set_action:
+      - lambda: |-
+          id(g_device_no) = (int) x;
+          if (x >= 1) ESP_LOGI("cfg", "Po restartu: grundig%d.local", (int) x);
+          else ESP_LOGI("cfg", "Po restartu: grundig.local");
+      - delay: 2s
+      - lambda: global_preferences->sync();
+    web_server: {sorting_group_id: grp_cfg, sorting_weight: 6}
+
   - platform: template
     name: "Žádaná teplota topení"
     icon: mdi:radiator
@@ -206,7 +457,7 @@ number:
       sorting_weight: 5
 
   - platform: template
-    name: "Žádaná teplota chlazení (neověřeno)"
+    name: "Žádaná teplota chlazení (?)"
     icon: mdi:snowflake
     unit_of_measurement: "°C"
     device_class: temperature
@@ -532,6 +783,14 @@ sensor:
     update_interval: 10s
     web_server: {sorting_group_id: grp_diag, sorting_weight: 2}
   - platform: template
+    name: "Modbus výjimky (odmítnuté dotazy)"
+    lambda: return id(ghp).exceptions();
+    accuracy_decimals: 0
+    state_class: total_increasing
+    entity_category: diagnostic
+    update_interval: 10s
+    web_server: {sorting_group_id: grp_diag, sorting_weight: 2}
+  - platform: template
     name: "Od posledního rámce"
     lambda: return id(ghp).seconds_since_frame();
     unit_of_measurement: "s"
@@ -627,9 +886,11 @@ binary_sensor:
     web_server: {sorting_group_id: grp_state, sorting_weight: 8}
   - platform: template
     name: "Ventilátor běží"
+    # MM10: registr 310 ("Fan status" podle sniferu MM08) zustava 0 i pri behu,
+    # bezi-li ventilator, ukazuji to otacky DC ventilatoru 1/2 (324/325) v %.
     lambda: |-
-      if (!id(ghp).has_reg(310)) return {};
-      return id(ghp).reg(310) != 0;
+      if (!id(ghp).has_reg(324) && !id(ghp).has_reg(325)) return {};
+      return id(ghp).reg(324) > 0 || id(ghp).reg(325) > 0;
     web_server: {sorting_group_id: grp_state, sorting_weight: 9}
   - platform: template
     name: "Elektrický ohřev potrubí"

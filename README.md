@@ -16,7 +16,7 @@ Kód komponenty je napsaný znovu pro ESPHome.
 - Jednotka z ovladače čte (0x03) nastavení: registry 2000–2006 a servisní 2100–2198.
 - ESP jen poslouchá. Zápis (0x06 do ovladače) vloží hned po odpovědi ovladače
   na čtení, jen když:
-  1. je zapnutý přepínač **Povolit zápis** (po 30 min se sám vypne, po restartu je vypnutý),
+  1. je zapnutý přepínač **Povolit zápis** (sám se vypne po nastavitelné době, výchozí 30 min, 0 = nikdy; po restartu je vždy vypnutý),
   2. registr a hodnota jsou v povoleném rozsahu (`is_write_allowed` v `components/ghp_mm/ghp_mm.cpp`).
 - Zápis se počítá za potvrzený, až když jednotka při dalším čtení uvidí novou hodnotu.
   Jinak se zopakuje, nejvýš třikrát.
@@ -43,7 +43,7 @@ má MM08.
 ## Hardware
 
 - Wemos D1 mini PRO (ESP8266, 16 MB flash)
-- modul RS485 **na 3,3 V** (MAX3485 / SP3485). Ne MAX485 na 5 V, GPIO ESP8266 nejsou 5V tolerantní.
+- převodník RS485 **MAX487** (holý čip, 5 V) + odpory 1k, 2k, 10k a kondenzátor 100 nF. Výstup RO jde přes dělič, GPIO ESP8266 nejsou 5V tolerantní.
 - step-down měnič 12 V → 5 V (napájení z oranžového vodiče konektoru)
 
 ### Zapojení
@@ -53,24 +53,40 @@ ovladač zůstává připojený.
 
 | Vodič | Význam | Kam |
 |---|---|---|
-| červený | RS485 A | A modulu RS485 |
-| hnědý | RS485 B | B modulu RS485 |
-| černý | GND | GND modulu, GND D1 mini, GND (−) měniče |
-| oranžový | +12 V | vstup (+) měniče → výstup 5 V do pinu **5V** D1 mini |
+| červený | RS485 A | pin 6 (A) MAX487 |
+| hnědý | RS485 B | pin 7 (B) MAX487 |
+| černý | GND | pin 5 MAX487, GND D1 mini, GND (−) měniče |
+| oranžový | +12 V | vstup (+) měniče → výstup 5 V do pinu **5V** D1 mini a do pinu 8 MAX487 |
 
-| D1 mini | GPIO | Modul RS485 |
-|---|---|---|
-| D7 | GPIO13 (RX) | RO |
-| D8 | GPIO15 (TX) | DI |
-| D1 | GPIO5 | DE + /RE (spojené) |
-| 3V3 | – | VCC |
-| G | – | GND |
+Převodník je holý čip **MAX487** (DIP-8 / SO-8) napájený z **5 V**. Na 3,3 V
+je mimo specifikaci (4,75–5,25 V).
 
-Pozor:
-- **D8 (GPIO15) musí být při startu v nule.** Když má modul na DI pull-up
-  (u levných modulů bývá 10k), D1 mini nenabootuje. Pak přidej pull-down
-  4k7 z D8 na GND, nebo pull-up z modulu odstraň.
-- Zakončovací rezistor 120 Ω na modulu **nezapojuj**: sběrnice je krátká a už je zakončená.
+| MAX487 | Kam |
+|---|---|
+| 8 VCC | 5 V + kondenzátor 100 nF k GND (co nejblíž čipu) |
+| 5 GND | GND |
+| 1 RO | přes 1 kΩ do D7 (GPIO13), z D7 2 kΩ na GND (dělič 5 V → 3,3 V) |
+| 2 /RE | přímo na GND (přijímač běží pořád) |
+| 3 DE | D1 (GPIO5) + 10 kΩ z D1 na GND |
+| 4 DI | D8 (GPIO15) |
+| 6 A | červený vodič |
+| 7 B | hnědý vodič |
+
+Proč takhle:
+- **/RE na GND:** RO nikdy neplave. ESP slyší i vlastní zápis (ozvěnu),
+  komponenta ho přečte jako platný rámec 0x06 a nevadí jí to.
+- **10k pull-down na DE:** během bootu je GPIO5 plovoucí a pull-down drží
+  vysílač vypnutý. Sběrnice se tak při restartu ani OTA neruší. Po startu
+  DE řídí firmware (`flow_control_pin`) a zapne ho jen na dobu odeslání
+  zápisu, a to jen při zapnutém „Povolit zápis“.
+- **DI na D8:** holý čip nemá na vstupech pull-upy, takže D8 zůstane při
+  startu v nule (pull-down na desce D1 mini) a deska normálně nabootuje.
+  Dokud je DE v nule, stav DI nic nevysílá.
+- 3,3 V z ESP na DI a DE stačí, MAX487 bere jako logickou jedničku už 2 V.
+- Zakončovací rezistor 120 Ω **nedávej**: sběrnice je krátká a už je zakončená.
+- Místo MAX487 jde použít i varianta na 3,3 V (např. MAX3483). Pak odpadne
+  dělič na RO a čip se napájí z 3V3. U modulů s automatickým řízením směru
+  (bez DE/RE) smaž v YAML `flow_control_pin`.
 - 12 V ani A/B nikdy nepřipojuj na piny ESP.
 - Než začneš sahat do jednotky, odpoj napájení tepelného čerpadla.
 
@@ -79,8 +95,8 @@ Pozor:
 ```powershell
 cd C:\Users\Amperak_W541\Claude_GHP
 python -m venv .venv
-.venv\Scripts\pip install esphome
-copy secrets.yaml.example secrets.yaml   # a vyplň hesla a WiFi
+.venv\Scripts\pip install -r requirements.txt   # verze ESPHome je zamknutá, viz CLAUDE.md
+copy secrets.yaml.example secrets.yaml   # a vyplň heslo pro OTA
 ```
 
 ESPHome spouštěj přes `esphome.cmd`. Ten nastaví cestu k toolchainu do `.esphome\`
@@ -104,11 +120,97 @@ Logy: UART0 je přesměrovaný na D7/D8, takže **po USB se nic nevypisuje**.
 Logy jsou na webové stránce, nebo:
 
 ```powershell
-.\esphome.cmd logs ghp-mm10.yaml --device ghp-mm10.local
+.\esphome.cmd logs ghp-mm10.yaml --device grundig.local
 ```
 
-Webové rozhraní: `http://ghp-mm10.local` (nebo IP), uživatel `admin`, heslo `web_password`.
-Když se ESP nepřipojí k WiFi, vytvoří AP „GHP-MM10 nastaveni“.
+Webové rozhraní: `http://grundig.local` (nebo IP), výchozí uživatel `admin`, heslo `admin`.
+
+Hlavní část webu se načítá z `oi.esphome.io`, takže prohlížeč potřebuje internet.
+Brána sama internet nepotřebuje, nastavení WiFi přes AP a Home Assistant fungují i bez něj.
+Barvu a tloušťku grafů upravuje `web/chart-style.js`.
+
+### Nastavení WiFi
+
+WiFi síť není ve firmwaru napevno. Při prvním startu, a kdykoli se ESP
+nepřipojí k uložené síti déle než 2 minuty, vysílá AP **„Grundig nastaveni“** (u zařízení číslo N „GrundigN nastaveni“)
+(výchozí heslo `12345678`).
+
+1. Připoj se k AP z mobilu nebo PC. Stránka se otevře sama, jinak jdi na `http://192.168.4.1`.
+2. Vyber síť ze seznamu, zadej heslo a ulož.
+3. ESP se restartuje a připojí. Údaje se uloží do flash ESP.
+
+ESP8266 umí jen 2,4 GHz sítě.
+
+### Více bran v jedné síti (číslo zařízení)
+
+Na webu v sekci **Nastavení brány** je „Číslo zařízení (po restartu)“ (0–99, výchozí 0):
+
+| Číslo | Adresa | Název (web, HA) | Nastavovací AP |
+|---|---|---|---|
+| 0 | `grundig.local` | Grundig TČ | Grundig nastaveni |
+| 1 | `grundig1.local` | Grundig TČ 1 | Grundig1 nastaveni |
+| 2 | `grundig2.local` | Grundig TČ 2 | Grundig2 nastaveni |
+
+Změna se projeví po „Restart brány“. Pak je web na nové adrese. Každá brána
+musí mít jiné číslo. Home Assistant je rozliší i podle MAC adresy a entity
+pojmenuje podle názvu (např. `sensor.grundig_tc_1_teplota_tuv`).
+
+Postup pro tři čerpadla: nahrát stejný firmware do všech tří D1 mini, každé
+připojit k WiFi a na webu nastavit číslo 1, 2 a 3. Do sítě je lepší
+připojovat je po jednom, protože všechny začínají jako `grundig.local`.
+
+### Automatické vypnutí zápisu
+
+„Vypnout zápis po min (0=nikdy)“ v sekci Nastavení brány určuje,
+za jak dlouho se „Povolit zápis“ sám vypne (výchozí 30 min). Změna platí hned,
+i když je zápis zrovna zapnutý. Po restartu ESP je zápis vždy vypnutý, i při
+hodnotě 0. Automatizace v HA ho proto má zapnout sama.
+
+### Změna hesel
+
+Výchozí hesla jsou slabá: AP `12345678`, web `admin` / `admin`. Změň je hned
+po prvním přihlášení na webu v sekci **Nastavení brány**:
+
+- **Heslo AP**: aspoň 8 znaků, projeví se po „Restart brány“.
+- **Uživatel webu** a **Heslo webu** (aspoň 4 znaky): platí hned,
+  prohlížeč se pak znovu zeptá na přihlášení.
+
+Hesla se ukládají do flash ESP a zůstanou i po vypnutí napájení. Heslo pro
+OTA (nahrávání z PC) je jen v `secrets.yaml`.
+
+> **Pozor při aktualizaci firmwaru:** ESP8266 ukládá nastavení do flash
+> v pořadí, v jakém je firmware vytváří. Když nová verze firmwaru **přidá
+> nějaké ukládané nastavení**, posunou se ostatní a uložená WiFi (případně
+> i další nastavení) se ztratí. ESP pak po 2 minutách vysílá nastavovací AP
+> a WiFi je potřeba zadat znovu. Běžné úpravy (nové senzory, změny textů)
+> to nezpůsobují.
+
+**Tovární nastavení** (smaže WiFi i hesla, vrátí výchozí `12345678` a `admin`/`admin`):
+- na webu tlačítko „Tovární reset (smaže vše)“, nebo
+- **5× zmáčknout tlačítko RST na D1 mini**. Mezi stisky nech ESP vždy
+  naběhnout (asi 1–2 s), ale nečekej déle než 10 s. Počítá se i 5× vypnutí
+  a zapnutí napájení. Po pátém stisku se ESP vymaže a vysílá AP.
+
+Krajní možnost, když nic z toho nejde: smazat flash přes USB a nahrát firmware znovu:
+
+```powershell
+.venv\Scripts\esptool --port COM7 erase-flash
+```
+
+```powershell
+.\esphome.cmd upload ghp-mm10.yaml --device COM7
+```
+
+### Nahrání firmwaru přes web
+
+Po prvním nahrání přes USB jdou další verze nahrát přímo z webové stránky:
+
+1. Na PC sestav firmware: `.\sestav-firmware.cmd`. Výsledek je
+   `firmware\grundig-ota.bin`.
+2. Na `http://grundig.local` v sekci **OTA Update** vyber tento soubor a nahraj.
+3. ESP se samo restartuje. WiFi i hesla zůstanou.
+
+Nahrávej jen `*-ota.bin` sestavený z tohoto projektu.
 
 ## Postup oživení
 
@@ -120,7 +222,20 @@ Když se ESP nepřipojí k WiFi, vytvoří AP „GHP-MM10 nastaveni“.
 4. Až hodnoty sedí, zapnout „Povolit zápis“ a zkusit změnit žádanou teplotu
    o 1 °C. Na ovladači se musí změnit a „Zápisy potvrzené“ se zvýší.
 
-## Home Assistant (později)
+## Home Assistant
 
-V `ghp-mm10.yaml` odkomentuj `api:`, do `secrets.yaml` přidej `api_key` a nahraj firmware.
-HA zařízení najde sám. Webserver může běžet dál.
+API je zapnuté (`api:`, port 6053) a funguje bez internetu. Šifrovací klíč
+ve firmwaru **není**. Při přidání brány ho vygeneruje Home Assistant, pošle ho
+do brány a uloží si ho u sebe. Každá brána tak má vlastní klíč a na webu
+brány se nikde nezobrazuje.
+
+1. Bránu připoj k WiFi a nastav jí číslo zařízení (u více bran).
+2. V HA: Nastavení → Zařízení a služby. HA by měl bránu najít sám
+   („Objeveno: grundig“). Jinak přidej integraci **ESPHome** a zadej
+   `grundig.local` nebo IP adresu.
+3. HA si klíč nastaví sám. Pokud se zeptá na šifrovací klíč, tvoje verze HA
+   automatické nastavení klíče neumí. Pak je potřeba klíč dát do firmwaru
+   (`api: encryption: key: !secret api_key`).
+
+Bez připojeného HA se brána nerestartuje (`reboot_timeout: 0s`).
+Klíč smaže tovární nastavení (5× RST). Bránu pak v HA přidej znovu.

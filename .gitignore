@@ -2,4 +2,6 @@
 .esphome/
 secrets.yaml
 __pycache__/
-build.log
+*.log
+firmware/
+logs/
