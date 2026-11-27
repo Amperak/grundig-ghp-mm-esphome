@@ -1,0 +1,704 @@
+# Grundig GHP-MM10 + ovladac GR-LC07 -> WiFi brana na Wemos D1 mini PRO (ESP8266)
+#
+# Zapojeni (viz README.md):
+#   D7 (GPIO13) = RX  <- RO modulu RS485 (3,3 V modul!)
+#   D8 (GPIO15) = TX  -> DI modulu RS485
+#   D1 (GPIO5)  = DE+/RE modulu RS485 (smer vysilani)
+#   RS485 A = cerveny vodic, B = hnedy vodic, GND = cerny
+#
+# Vychozi stav: ESP jen posloucha. Zapis do ovladace je mozny az po zapnuti
+# prepinace "Povolit zápis" (po 30 min se sam vypne, po restartu je vypnuty).
+
+esphome:
+  name: ghp-mm10
+  friendly_name: GHP-MM10
+
+esp8266:
+  board: d1_mini_pro
+
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [ghp_mm]
+
+# UART0 je presmerovany na D7/D8 -> po USB se nic nevypisuje, logy jsou
+# na webu (http://ghp-mm10.local) a pres "esphome logs" po WiFi.
+logger:
+  baud_rate: 0
+  level: DEBUG
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "GHP-MM10 nastaveni"
+    password: !secret ap_password
+
+captive_portal:
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+# Pro Home Assistant pozdeji odkomentuj (a v HA pridej zarizeni ESPHome):
+# api:
+#   encryption:
+#     key: !secret api_key
+
+web_server:
+  port: 80
+  version: 3
+  auth:
+    type: digest
+    username: admin
+    password: !secret web_password
+  sorting_groups:
+    - id: grp_ctrl
+      name: "Ovládání"
+      sorting_weight: 10
+    - id: grp_temp
+      name: "Teploty vody a vzduchu"
+      sorting_weight: 20
+    - id: grp_state
+      name: "Stav jednotky"
+      sorting_weight: 30
+    - id: grp_cool
+      name: "Kompresor a chladivo"
+      sorting_weight: 40
+    - id: grp_hydro
+      name: "Hydraulika"
+      sorting_weight: 50
+    - id: grp_diag
+      name: "Diagnostika brány"
+      sorting_weight: 90
+
+uart:
+  id: bus
+  rx_pin: GPIO13
+  tx_pin: GPIO15
+  baud_rate: 9600
+  rx_buffer_size: 512
+
+ghp_mm:
+  id: ghp
+  uart_id: bus
+  flow_control_pin: GPIO5
+  # true = kazdy ramec v logu (hex), hodi se pri prvnim oziveni
+  log_frames: false
+
+script:
+  - id: write_auto_off
+    mode: restart
+    then:
+      - delay: 30min
+      - switch.turn_off: sw_write
+
+# ============================================================ OVLADANI
+# Registry 2000-2006 jsou nastaveni v ovladaci, jednotka je cte.
+# 2003 (chlazeni) je NEOVERENO, 2004/2005 podle HA konfigurace autora sniferu.
+
+switch:
+  - platform: template
+    id: sw_write
+    name: "Povolit zápis"
+    icon: mdi:lock-open-variant
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+    turn_on_action:
+      - lambda: id(ghp).set_write_enabled(true);
+      - script.execute: write_auto_off
+    turn_off_action:
+      - lambda: id(ghp).set_write_enabled(false);
+      - script.stop: write_auto_off
+    web_server:
+      sorting_group_id: grp_ctrl
+      sorting_weight: 1
+
+  - platform: template
+    name: "Čerpadlo zapnuto"
+    icon: mdi:power
+    lambda: |-
+      if (!id(ghp).has_reg(2001)) return {};
+      return id(ghp).reg(2001) != 0;
+    turn_on_action:
+      - lambda: id(ghp).queue_write(2001, 1);
+    turn_off_action:
+      - lambda: id(ghp).queue_write(2001, 0);
+    web_server:
+      sorting_group_id: grp_ctrl
+      sorting_weight: 2
+
+select:
+  - platform: template
+    name: "Režim"
+    icon: mdi:thermostat
+    update_interval: 5s
+    options:
+      - "Chlazení"
+      - "Topení"
+      - "Auto"
+      - "TUV"
+      - "Chlazení + TUV"
+      - "Topení + TUV"
+    lambda: |-
+      if (!id(ghp).has_reg(2000)) return {};
+      switch (id(ghp).reg(2000)) {
+        case 1: return std::string("Chlazení");
+        case 2: return std::string("Topení");
+        case 4: return std::string("Auto");
+        case 8: return std::string("TUV");
+        case 9: return std::string("Chlazení + TUV");
+        case 10: return std::string("Topení + TUV");
+        default: return {};
+      }
+    set_action:
+      - lambda: |-
+          int v = 0;
+          if (x == "Chlazení") v = 1;
+          else if (x == "Topení") v = 2;
+          else if (x == "Auto") v = 4;
+          else if (x == "TUV") v = 8;
+          else if (x == "Chlazení + TUV") v = 9;
+          else if (x == "Topení + TUV") v = 10;
+          if (v) id(ghp).queue_write(2000, v);
+    web_server:
+      sorting_group_id: grp_ctrl
+      sorting_weight: 3
+
+number:
+  - platform: template
+    name: "Žádaná teplota topení"
+    icon: mdi:radiator
+    unit_of_measurement: "°C"
+    device_class: temperature
+    mode: box
+    min_value: 15
+    max_value: 60
+    step: 1
+    update_interval: 5s
+    lambda: |-
+      if (!id(ghp).has_reg(2004)) return {};
+      return id(ghp).reg(2004);
+    set_action:
+      - lambda: id(ghp).queue_write(2004, (int16_t) x);
+    web_server:
+      sorting_group_id: grp_ctrl
+      sorting_weight: 4
+
+  - platform: template
+    name: "Žádaná teplota TUV"
+    icon: mdi:water-boiler
+    unit_of_measurement: "°C"
+    device_class: temperature
+    mode: box
+    min_value: 20
+    max_value: 65
+    step: 1
+    update_interval: 5s
+    lambda: |-
+      if (!id(ghp).has_reg(2005)) return {};
+      return id(ghp).reg(2005);
+    set_action:
+      - lambda: id(ghp).queue_write(2005, (int16_t) x);
+    web_server:
+      sorting_group_id: grp_ctrl
+      sorting_weight: 5
+
+  - platform: template
+    name: "Žádaná teplota chlazení (neověřeno)"
+    icon: mdi:snowflake
+    unit_of_measurement: "°C"
+    device_class: temperature
+    mode: box
+    min_value: 5
+    max_value: 30
+    step: 1
+    update_interval: 5s
+    lambda: |-
+      if (!id(ghp).has_reg(2003)) return {};
+      return id(ghp).reg(2003);
+    set_action:
+      - lambda: id(ghp).queue_write(2003, (int16_t) x);
+    web_server:
+      sorting_group_id: grp_ctrl
+      sorting_weight: 6
+
+# ============================================================ SENZORY
+
+sensor:
+  # --- teploty (1000-1003, 300 blok) ---
+  - platform: template
+    name: "Teplota zpátečky"
+    lambda: return id(ghp).reg_f(1001);
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 10s
+    web_server: {sorting_group_id: grp_temp, sorting_weight: 1}
+  - platform: template
+    name: "Výstupní teplota"
+    lambda: return id(ghp).reg_f(1003);
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 10s
+    web_server: {sorting_group_id: grp_temp, sorting_weight: 2}
+  - platform: template
+    name: "Teplota TUV"
+    lambda: return id(ghp).reg_f(1002);
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 10s
+    web_server: {sorting_group_id: grp_temp, sorting_weight: 3}
+  - platform: template
+    name: "Venkovní teplota"
+    lambda: return id(ghp).reg_f(302);
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 10s
+    web_server: {sorting_group_id: grp_temp, sorting_weight: 4}
+  - platform: template
+    name: "Teplota výstupu jednotky"
+    lambda: return id(ghp).reg_f(303);
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 10s
+    web_server: {sorting_group_id: grp_temp, sorting_weight: 5}
+  - platform: template
+    name: "Teplota zpátečky jednotky"
+    lambda: return id(ghp).reg_f(329);
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 10s
+    web_server: {sorting_group_id: grp_temp, sorting_weight: 6}
+  - platform: template
+    name: "Teplota nádrže nebo vnitřní"
+    lambda: return id(ghp).reg_f(328);
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 10s
+    web_server: {sorting_group_id: grp_temp, sorting_weight: 7}
+
+  # --- kompresor a chladivo (300-339) ---
+  - platform: template
+    name: "Frekvence kompresoru"
+    lambda: return id(ghp).reg_f(300);
+    unit_of_measurement: "Hz"
+    device_class: frequency
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 10s
+    web_server: {sorting_group_id: grp_cool, sorting_weight: 1}
+  - platform: template
+    name: "Proud kompresoru"
+    lambda: return id(ghp).reg_f(321);
+    unit_of_measurement: "A"
+    device_class: current
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 10s
+    web_server: {sorting_group_id: grp_cool, sorting_weight: 2}
+  - platform: template
+    name: "Vstupní proud AC"
+    lambda: return id(ghp).reg_f(315);
+    unit_of_measurement: "A"
+    device_class: current
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 10s
+    web_server: {sorting_group_id: grp_cool, sorting_weight: 3}
+  - platform: template
+    name: "Vstupní napětí"
+    lambda: return id(ghp).reg_f(316, 10.0f);
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 10s
+    web_server: {sorting_group_id: grp_cool, sorting_weight: 4}
+  - platform: template
+    name: "Napětí DC sběrnice"
+    lambda: return id(ghp).reg_f(320);
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 10s
+    web_server: {sorting_group_id: grp_cool, sorting_weight: 5}
+  - platform: template
+    name: "Teplota výtlaku"
+    lambda: return id(ghp).reg_f(304);
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 10s
+    web_server: {sorting_group_id: grp_cool, sorting_weight: 6}
+  - platform: template
+    name: "Teplota sání"
+    lambda: return id(ghp).reg_f(305);
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 10s
+    web_server: {sorting_group_id: grp_cool, sorting_weight: 7}
+  - platform: template
+    name: "Teplota výparníku"
+    lambda: return id(ghp).reg_f(306);
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 10s
+    web_server: {sorting_group_id: grp_cool, sorting_weight: 8}
+  - platform: template
+    name: "Teplota za expanzním ventilem"
+    lambda: return id(ghp).reg_f(307);
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 10s
+    web_server: {sorting_group_id: grp_cool, sorting_weight: 9}
+  - platform: template
+    name: "Saturační teplota nízkého tlaku"
+    lambda: return id(ghp).reg_f(332);
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 10s
+    web_server: {sorting_group_id: grp_cool, sorting_weight: 10}
+  - platform: template
+    name: "Otevření EEV"
+    lambda: return id(ghp).reg_f(301);
+    unit_of_measurement: "P"
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 10s
+    web_server: {sorting_group_id: grp_cool, sorting_weight: 11}
+  - platform: template
+    name: "Otevření EEV-2"
+    lambda: return id(ghp).reg_f(330);
+    unit_of_measurement: "P"
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 10s
+    web_server: {sorting_group_id: grp_cool, sorting_weight: 12}
+  - platform: template
+    name: "Teplota vstupu ekonomizéru"
+    lambda: return id(ghp).reg_f(326);
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 10s
+    web_server: {sorting_group_id: grp_cool, sorting_weight: 13}
+  - platform: template
+    name: "Teplota výstupu ekonomizéru"
+    lambda: return id(ghp).reg_f(327);
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 10s
+    web_server: {sorting_group_id: grp_cool, sorting_weight: 14}
+  - platform: template
+    name: "Teplota PFC"
+    lambda: return id(ghp).reg_f(322);
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 10s
+    web_server: {sorting_group_id: grp_cool, sorting_weight: 15}
+  - platform: template
+    name: "Teplota IPM"
+    lambda: return id(ghp).reg_f(323);
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 10s
+    web_server: {sorting_group_id: grp_cool, sorting_weight: 16}
+  - platform: template
+    name: "Ventilátor 1"
+    lambda: return id(ghp).reg_f(324);
+    unit_of_measurement: "%"
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 10s
+    web_server: {sorting_group_id: grp_cool, sorting_weight: 17}
+  - platform: template
+    name: "Ventilátor 2"
+    lambda: return id(ghp).reg_f(325);
+    unit_of_measurement: "%"
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 10s
+    web_server: {sorting_group_id: grp_cool, sorting_weight: 18}
+
+  # --- hydraulika ---
+  - platform: template
+    name: "Průtok"
+    lambda: return id(ghp).reg_f(337, 0.1f);
+    unit_of_measurement: "m³/h"
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 10s
+    web_server: {sorting_group_id: grp_hydro, sorting_weight: 1}
+  - platform: template
+    name: "Tlak vody vstup"
+    lambda: return id(ghp).reg_f(335, 0.1f);
+    unit_of_measurement: "bar"
+    device_class: pressure
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 10s
+    web_server: {sorting_group_id: grp_hydro, sorting_weight: 2}
+  - platform: template
+    name: "Tlak vody výstup"
+    lambda: return id(ghp).reg_f(336, 0.1f);
+    unit_of_measurement: "bar"
+    device_class: pressure
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 10s
+    web_server: {sorting_group_id: grp_hydro, sorting_weight: 3}
+  - platform: template
+    name: "Výkon oběhového čerpadla"
+    lambda: return id(ghp).reg_f(331);
+    unit_of_measurement: "%"
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 10s
+    web_server: {sorting_group_id: grp_hydro, sorting_weight: 4}
+  - platform: template
+    name: "PWM zpětné vazby čerpadla"
+    lambda: return id(ghp).reg_f(338);
+    unit_of_measurement: "%"
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 10s
+    web_server: {sorting_group_id: grp_hydro, sorting_weight: 5}
+
+  # --- servisni nastaveni (jen cteni; jednotka je cte jen po zmene) ---
+  - platform: template
+    name: "Hystereze topení a chlazení (S1)"
+    lambda: return id(ghp).reg_f(2100, 1.0f, 86400000);
+    unit_of_measurement: "°C"
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    update_interval: 60s
+    web_server: {sorting_group_id: grp_state, sorting_weight: 50}
+  - platform: template
+    name: "Hystereze TUV (S2)"
+    lambda: return id(ghp).reg_f(2101, 1.0f, 86400000);
+    unit_of_measurement: "°C"
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    update_interval: 60s
+    web_server: {sorting_group_id: grp_state, sorting_weight: 51}
+
+  # --- diagnostika brany ---
+  - platform: template
+    name: "Platné rámce"
+    lambda: return id(ghp).frames_ok();
+    accuracy_decimals: 0
+    state_class: total_increasing
+    entity_category: diagnostic
+    update_interval: 10s
+    web_server: {sorting_group_id: grp_diag, sorting_weight: 1}
+  - platform: template
+    name: "Zahozené bajty"
+    lambda: return id(ghp).bad_bytes();
+    accuracy_decimals: 0
+    state_class: total_increasing
+    entity_category: diagnostic
+    update_interval: 10s
+    web_server: {sorting_group_id: grp_diag, sorting_weight: 2}
+  - platform: template
+    name: "Od posledního rámce"
+    lambda: return id(ghp).seconds_since_frame();
+    unit_of_measurement: "s"
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    update_interval: 5s
+    web_server: {sorting_group_id: grp_diag, sorting_weight: 3}
+  - platform: template
+    name: "Zápisy odeslané"
+    lambda: return id(ghp).writes_sent();
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    update_interval: 5s
+    web_server: {sorting_group_id: grp_diag, sorting_weight: 4}
+  - platform: template
+    name: "Zápisy potvrzené"
+    lambda: return id(ghp).writes_confirmed();
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    update_interval: 5s
+    web_server: {sorting_group_id: grp_diag, sorting_weight: 5}
+  - platform: template
+    name: "Zápisy nepotvrzené"
+    lambda: return id(ghp).writes_failed();
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    update_interval: 5s
+    web_server: {sorting_group_id: grp_diag, sorting_weight: 6}
+  - platform: template
+    name: "Zápisy ve frontě"
+    lambda: return id(ghp).pending_writes();
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    update_interval: 2s
+    web_server: {sorting_group_id: grp_diag, sorting_weight: 7}
+  - platform: wifi_signal
+    name: "WiFi signál"
+    update_interval: 60s
+    web_server: {sorting_group_id: grp_diag, sorting_weight: 8}
+  - platform: uptime
+    name: "Doba běhu"
+    update_interval: 60s
+    web_server: {sorting_group_id: grp_diag, sorting_weight: 9}
+
+binary_sensor:
+  - platform: template
+    name: "Odmrazování"
+    lambda: |-
+      if (!id(ghp).has_reg(1000)) return {};
+      return (id(ghp).reg(1000) & 0x02) != 0;
+    web_server: {sorting_group_id: grp_state, sorting_weight: 1}
+  - platform: template
+    name: "Protimrazová ochrana"
+    lambda: |-
+      if (!id(ghp).has_reg(1000)) return {};
+      return (id(ghp).reg(1000) & 0x04) != 0;
+    web_server: {sorting_group_id: grp_state, sorting_weight: 2}
+  - platform: template
+    name: "Návrat oleje"
+    lambda: |-
+      if (!id(ghp).has_reg(1000)) return {};
+      return (id(ghp).reg(1000) & 0x01) != 0;
+    web_server: {sorting_group_id: grp_state, sorting_weight: 3}
+  - platform: template
+    name: "Noční režim"
+    lambda: |-
+      if (!id(ghp).has_reg(2002)) return {};
+      return (id(ghp).reg(2002) & 0x10) != 0;
+    web_server: {sorting_group_id: grp_state, sorting_weight: 4}
+  - platform: template
+    name: "Oběhové čerpadlo"
+    lambda: |-
+      if (!id(ghp).has_reg(308)) return {};
+      return id(ghp).reg(308) != 0;
+    web_server: {sorting_group_id: grp_state, sorting_weight: 5}
+  - platform: template
+    name: "Trojcestný ventil (TUV)"
+    lambda: |-
+      if (!id(ghp).has_reg(311)) return {};
+      return id(ghp).reg(311) != 0;
+    web_server: {sorting_group_id: grp_state, sorting_weight: 6}
+  - platform: template
+    name: "Čtyřcestný ventil"
+    lambda: |-
+      if (!id(ghp).has_reg(309)) return {};
+      return id(ghp).reg(309) != 0;
+    web_server: {sorting_group_id: grp_state, sorting_weight: 7}
+  - platform: template
+    name: "Dvoucestný ventil"
+    lambda: |-
+      if (!id(ghp).has_reg(312)) return {};
+      return id(ghp).reg(312) != 0;
+    web_server: {sorting_group_id: grp_state, sorting_weight: 8}
+  - platform: template
+    name: "Ventilátor běží"
+    lambda: |-
+      if (!id(ghp).has_reg(310)) return {};
+      return id(ghp).reg(310) != 0;
+    web_server: {sorting_group_id: grp_state, sorting_weight: 9}
+  - platform: template
+    name: "Elektrický ohřev potrubí"
+    lambda: |-
+      if (!id(ghp).has_reg(313)) return {};
+      return id(ghp).reg(313) != 0;
+    web_server: {sorting_group_id: grp_state, sorting_weight: 10}
+  - platform: template
+    name: "Elektrický ohřev nádrže"
+    lambda: |-
+      if (!id(ghp).has_reg(314)) return {};
+      return id(ghp).reg(314) != 0;
+    web_server: {sorting_group_id: grp_state, sorting_weight: 11}
+  - platform: template
+    name: "Vysoký tlak 2"
+    lambda: |-
+      if (!id(ghp).has_reg(318)) return {};
+      return id(ghp).reg(318) != 0;
+    web_server: {sorting_group_id: grp_state, sorting_weight: 12}
+  - platform: template
+    name: "Ohřev vany (chassis)"
+    lambda: |-
+      if (!id(ghp).has_reg(319)) return {};
+      return id(ghp).reg(319) != 0;
+    web_server: {sorting_group_id: grp_state, sorting_weight: 13}
+  - platform: template
+    name: "Ohřev kompresoru"
+    lambda: |-
+      if (!id(ghp).has_reg(333)) return {};
+      return id(ghp).reg(333) != 0;
+    web_server: {sorting_group_id: grp_state, sorting_weight: 14}
+  - platform: template
+    name: "Ohřev deskového výměníku"
+    lambda: |-
+      if (!id(ghp).has_reg(334)) return {};
+      return id(ghp).reg(334) != 0;
+    web_server: {sorting_group_id: grp_state, sorting_weight: 15}
+  - platform: template
+    name: "Komunikace s jednotkou"
+    device_class: connectivity
+    entity_category: diagnostic
+    lambda: |-
+      float s = id(ghp).seconds_since_frame();
+      return !std::isnan(s) && s < 30;
+    web_server: {sorting_group_id: grp_diag, sorting_weight: 0}
+
+text_sensor:
+  - platform: template
+    name: "Porucha"
+    icon: mdi:alert-circle-outline
+    update_interval: 10s
+    # 20481 = 0x5001 = "P01" -> horni bajt = pismeno, dolni = cislo (odvozeno z jedne chyby, NEOVERENO)
+    lambda: |-
+      if (!id(ghp).has_reg(1004)) return {};
+      uint16_t v = (uint16_t) id(ghp).reg(1004);
+      if (v == 0) return std::string("bez poruchy");
+      char buf[24];
+      uint8_t hi = v >> 8, lo = v & 0xFF;
+      if (hi >= 'A' && hi <= 'Z')
+        snprintf(buf, sizeof(buf), "%c%02u (kód %u)", hi, lo, v);
+      else
+        snprintf(buf, sizeof(buf), "kód %u", v);
+      return std::string(buf);
+    web_server: {sorting_group_id: grp_state, sorting_weight: 0}
+  - platform: wifi_info
+    ip_address:
+      name: "IP adresa"
+      web_server: {sorting_group_id: grp_diag, sorting_weight: 20}
+  - platform: version
+    name: "Verze ESPHome"
+    hide_timestamp: true
+    web_server: {sorting_group_id: grp_diag, sorting_weight: 21}

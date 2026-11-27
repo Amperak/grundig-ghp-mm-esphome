@@ -1,0 +1,5 @@
+.venv/
+.esphome/
+secrets.yaml
+__pycache__/
+build.log
