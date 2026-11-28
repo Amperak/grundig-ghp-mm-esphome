@@ -955,6 +955,17 @@ text_sensor:
         snprintf(buf, sizeof(buf), "kód %u", v);
       return std::string(buf);
     web_server: {sorting_group_id: grp_state, sorting_weight: 0}
+  - platform: template
+    name: "Termostat"
+    icon: mdi:thermostat
+    update_interval: 5s
+    # Odvozeno z registru 330 (v mape "Otevreni EEV-2"): pri rozepnuti kontaktu
+    # termostatu spadl do ~7 s na 0, po sepnuti se do ~1 s vratil na 2 (2026-11-28).
+    # NEOVERENO: 0 muze znamenat i zastaveni po dosazeni zadane teploty.
+    lambda: |-
+      if (!id(ghp).has_reg(330)) return {};
+      return std::string(id(ghp).reg(330) != 0 ? "zapnuto" : "vypnuto");
+    web_server: {sorting_group_id: grp_state, sorting_weight: 0.5}
   - platform: wifi_info
     ip_address:
       name: "IP adresa"
